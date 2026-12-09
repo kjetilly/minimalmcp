@@ -1,0 +1,13 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+  "mcpServers": {
+    "remote-hello": {
+      "type": "stdio",
+      "command": "uv",
+      "args": ["run", "--script", "server.py"],
+      "env": {
+        "UV_CACHE_DIR": "${PLUGIN_DATA}/uv-cache"
+      }
+    }
+  }
+}
