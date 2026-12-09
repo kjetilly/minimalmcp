@@ -4,14 +4,19 @@ import asyncio
 import base64
 import hashlib
 import json
+import logging
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from zipfile import ZipFile
+
+from plugin_logging import JsonFormatter, data_directory
 
 
 ROOT = Path(__file__).resolve().parent
@@ -20,6 +25,10 @@ GREETING = "Hello from remote server"
 RUNTIME_FILES = (
     "plugin.json", "mcp.json", "config.toml", "requirements.txt",
     "launch.py", "server.py", "logged_stdio.py", "plugin_logging.py",
+)
+PROCESS_GROUP = (
+    {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+    if os.name == "nt" else {"start_new_session": True}
 )
 
 # Implement just remote echo and record the actual argv received from the server.
@@ -41,7 +50,73 @@ def main():
 '''
 
 
-def install_ssh_fixture(home: Path) -> tuple[Path, Path]:
+async def stop_process_tree(process):
+    """Stop only this deployment's subprocess and its descendants before cleanup."""
+    if process.returncode is None:
+        if os.name == "nt":
+            taskkill = Path(os.environ["SystemRoot"]) / "System32" / "taskkill.exe"
+            command = [str(taskkill), "/PID", str(process.pid), "/T", "/F"]
+            killer = await asyncio.create_subprocess_exec(*command, stdout=subprocess.DEVNULL)
+            status = await killer.wait()
+            if status and process.returncode is None:
+                raise subprocess.CalledProcessError(status, command)
+        else:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass  # The process exited as we cancelled it.
+    await process.wait()
+
+
+async def run_installer(command, *, cwd=None, env=None):
+    seconds = os.environ.get("REMOTE_HELLO_INSTALL_TIMEOUT")
+    if seconds is not None and (not seconds.isdecimal() or int(seconds) <= 0):
+        raise ValueError("REMOTE_HELLO_INSTALL_TIMEOUT must be a positive whole number of seconds.")
+    timeout = int(seconds) if seconds is not None else None
+    process = await asyncio.create_subprocess_exec(
+        *command, cwd=cwd, env=env, stdin=subprocess.DEVNULL, **PROCESS_GROUP,
+    )
+    try:
+        status = await asyncio.wait_for(process.wait(), timeout)
+    except TimeoutError:
+        raise subprocess.TimeoutExpired(command, timeout) from None
+    finally:
+        if process.returncode is None:
+            await stop_process_tree(process)
+    if status:
+        raise subprocess.CalledProcessError(status, command)
+
+
+def cleanup_deployment(temp):
+    # Windows may briefly retain a file handle after taskkill reports success.
+    for delay in (0.05, 0.2, 0.5, 1):
+        try:
+            temp.cleanup()
+            return
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) not in (5, 32, 33):
+                raise
+            time.sleep(delay)
+    temp.cleanup()
+
+
+def save_install_failure(log: Path, error: BaseException) -> None:
+    record = logging.LogRecord("remote_hello.deployment", logging.ERROR, __file__, 0,
+                               "deployment.install_failed", (), (type(error), error, error.__traceback__))
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", prefix="remote-hello-install-", suffix=".jsonl", delete=False,
+        ) as saved:
+            if log.is_file():
+                with log.open(encoding="utf-8") as source:
+                    shutil.copyfileobj(source, saved)
+            print(JsonFormatter("deployment").format(record), file=saved)
+        error.add_note(f"Installer JSON log saved to {saved.name}")
+    except OSError as save_error:
+        error.add_note(f"Could not save the installer log: {save_error}")
+
+
+async def install_ssh_fixture(home: Path) -> tuple[Path, Path]:
     """Let pip generate a native console launcher (ssh.exe on Windows) offline."""
     name = "remote_hello_ssh_fixture"
     info = f"{name}-1.0.dist-info"
@@ -62,10 +137,9 @@ def install_ssh_fixture(home: Path) -> tuple[Path, Path]:
         archive.writestr(f"{info}/RECORD", "".join(records) + f"{info}/RECORD,,\n")
 
     packages = home / "fixture"
-    subprocess.run(
+    await run_installer(
         [sys.executable, "-m", "pip", "--disable-pip-version-check", "--no-input", "install",
          "--quiet", "--no-index", "--no-cache-dir", "--no-deps", "--target", str(packages), str(wheel)],
-        stdin=subprocess.DEVNULL, check=True, timeout=60,
     )
     executable, = packages.rglob("ssh.exe" if os.name == "nt" else "ssh")
     return executable.parent, packages
@@ -75,7 +149,7 @@ class DeploymentTests(unittest.IsolatedAsyncioTestCase):
     @classmethod
     def setUpClass(cls):
         temp = tempfile.TemporaryDirectory(prefix="remote-hello-deployment-")
-        cls.addClassCleanup(temp.cleanup)
+        cls.addClassCleanup(cleanup_deployment, temp)
         cls.plugin = Path(temp.name) / "installed plugin"
         cls.data = Path(temp.name) / "plugin data"
         cls.plugin.mkdir()
@@ -94,10 +168,18 @@ class DeploymentTests(unittest.IsolatedAsyncioTestCase):
         ]
         cls.command = [entry["command"], *args]
         cls.host_env = dict(os.environ, PLUGIN_ROOT=str(cls.plugin), PLUGIN_DATA=str(cls.data))
-        subprocess.run(
-            [*cls.command, "--install-only"], cwd=cls.plugin, env=cls.host_env,
-            stdin=subprocess.DEVNULL, check=True, timeout=240,
-        )
+        # Share downloaded wheels between runs. The installed packages are always fresh.
+        cache = Path(os.environ.get("PIP_CACHE_DIR") or data_directory() / "pip-cache")
+        cls.host_env["PIP_CACHE_DIR"] = str(cache.expanduser().resolve())
+        log = cls.data / "logs" / "remote-hello.jsonl"
+        print(f"Preparing dependencies with pip. Live JSON log at {log}", file=sys.stderr, flush=True)
+        try:
+            asyncio.run(run_installer([*cls.command, "--install-only"], cwd=cls.plugin, env=cls.host_env))
+        except (Exception, KeyboardInterrupt) as exc:
+            save_install_failure(log, exc)
+            if isinstance(exc, KeyboardInterrupt):
+                cleanup_deployment(temp)  # unittest skips class cleanup on Ctrl+C.
+            raise
 
     async def rpc(self, process, request_id, method, **params):
         params["_meta"] = {
@@ -123,6 +205,7 @@ class DeploymentTests(unittest.IsolatedAsyncioTestCase):
         process = await asyncio.create_subprocess_exec(
             *self.command, cwd=self.plugin, env=env,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            **PROCESS_GROUP,
         )
         try:
             discovery = await self.rpc(process, 1, "server/discover")
@@ -143,8 +226,7 @@ class DeploymentTests(unittest.IsolatedAsyncioTestCase):
             try:
                 await asyncio.wait_for(process.wait(), timeout=10)
             except TimeoutError:
-                process.kill()
-                await process.wait()
+                await stop_process_tree(process)
                 self.fail("The MCP server did not exit after stdin closed.")
         self.assertEqual(process.returncode, 0)
 
@@ -159,7 +241,7 @@ class DeploymentTests(unittest.IsolatedAsyncioTestCase):
         host = "deployment-test.invalid"
         home = self.data / "fake home"
         home.mkdir()
-        bin_dir, packages = await asyncio.to_thread(install_ssh_fixture, home)
+        bin_dir, packages = await install_ssh_fixture(home)
         env = dict(self.host_env, HOME=str(home), USERPROFILE=str(home), PYTHONPATH=str(packages),
                    PATH=str(bin_dir) + os.pathsep + self.host_env.get("PATH", os.defpath))
         env.pop("SSH_AUTH_SOCK", None)

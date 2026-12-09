@@ -3,11 +3,13 @@
 import errno
 import hashlib
 import logging
+import os
 import site
 import subprocess
 import sys
 import sysconfig
 import tempfile
+from collections import deque
 from pathlib import Path
 
 from plugin_logging import configure_logging, data_directory
@@ -15,6 +17,31 @@ from plugin_logging import configure_logging, data_directory
 
 REQUIREMENTS = Path(__file__).resolve().with_name("requirements.txt")
 logger = logging.getLogger("remote_hello.install")
+
+
+def pip_install(staging: Path, cache_dir: Path) -> None:
+    command = [
+        sys.executable, "-u", "-m", "pip", "--disable-pip-version-check", "--no-input",
+        "--cache-dir", str(cache_dir), "install", "--progress-bar", "off",
+        "--target", str(staging), "-r", str(REQUIREMENTS),
+    ]
+    tail = deque(maxlen=12)
+    with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, text=True, errors="replace") as pip:
+        for line in pip.stdout:
+            diagnostic = line.rstrip()
+            if not diagnostic:
+                continue
+            tail.append(diagnostic)
+            prefix = diagnostic.lstrip().partition(":")[0].upper()
+            level = {"ERROR": logging.ERROR, "WARNING": logging.WARNING}.get(prefix, logging.INFO)
+            logger.log(level, "pip.diagnostic", extra={"fields": {"diagnostic": diagnostic}})
+        status = pip.wait()
+    if status:
+        logger.error("pip.install_failed", extra={"fields": {
+            "exit_code": status, "diagnostic": "\n".join(tail),
+        }})
+        raise RuntimeError(f"pip install exited with status {status}.")
 
 
 def install_dependencies() -> None:
@@ -29,21 +56,8 @@ def install_dependencies() -> None:
         with tempfile.TemporaryDirectory(dir=packages) as workspace:
             staging = Path(workspace) / "site"
             logger.info("pip.install_started", extra={"fields": {"target": str(target)}})
-            result = subprocess.run(
-                [sys.executable, "-m", "pip", "--disable-pip-version-check", "--no-input",
-                 "--cache-dir", str(packages.parent / "pip-cache"),
-                 "install", "--quiet", "--target", str(staging), "-r", str(REQUIREMENTS)],
-                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, errors="replace",
-            )
-            if result.returncode:
-                logger.error("pip.install_failed", extra={"fields": {
-                    "exit_code": result.returncode, "diagnostic": result.stdout.strip(),
-                }})
-                raise RuntimeError(f"pip install exited with status {result.returncode}.")
-            if result.stdout.strip():
-                level = logging.ERROR if "ERROR:" in result.stdout else logging.WARNING
-                logger.log(level, "pip.diagnostic", extra={"fields": {"diagnostic": result.stdout.strip()}})
+            cache_dir = Path(os.environ.get("PIP_CACHE_DIR") or packages.parent / "pip-cache")
+            pip_install(staging, cache_dir)
             # Publish only a complete install. A concurrent launch may have finished first.
             try:
                 staging.rename(target)

@@ -41,6 +41,7 @@ appear as `[REDACTED]`. This snapshot describes the local process that launches 
 
 Each tool call has a `call_id`. Its completion or failure records elapsed time,
 the configured host once resolved, and the SSH exit code when available.
+Pip writes progress to the JSON log as it runs.
 Installer failures, invalid MCP messages, MCP error responses, tool exceptions,
 and uncaught exceptions are logged. Tool and uncaught exceptions include a traceback.
 
@@ -53,9 +54,18 @@ python3 test_deployment.py
 ```
 
 In Windows PowerShell, run `python .\test_deployment.py` from the extracted folder.
+The Windows ZIP sets the manifest command to `python`. For a source checkout,
+set `command` in `mcp.json` to `python` if PowerShell cannot find `python3`.
 
-The script stages a temporary plugin, installs its dependencies with pip, and
-launches the manifest command twice. Each run sends `server/discover`,
+The script prints the live installer log path before preparing a fresh deployment.
+It reuses pip downloads from `PIP_CACHE_DIR` or the normal plugin data directory's
+`pip-cache`. By default it waits for pip and the server import to finish. To set
+a time limit for each install in PowerShell, set
+`$env:REMOTE_HELLO_INSTALL_TIMEOUT = "900"` (seconds). On timeout or Ctrl+C,
+the test stops the installer's process tree before cleaning up. A failed preflight
+prints the path to a saved JSON log containing the pip output and the setup error.
+
+After setup, the test launches the manifest command twice. Each run sends `server/discover`,
 `tools/list`, and `tools/call` over MCP `2026-07-28`. The local check uses a
 temporary SSH executable to verify the arguments and forwarded stdout. The
 live check uses your normal SSH configuration and requires
