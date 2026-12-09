@@ -1,4 +1,4 @@
-"""Stage the plugin and verify its stdio RPCs with local SSH and with pilatusslurm."""
+"""Stage the plugin and verify its stdio RPCs with a local SSH fixture and the configured server."""
 
 import asyncio
 import base64
@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import unittest
 from pathlib import Path
 from zipfile import ZipFile
@@ -145,6 +146,8 @@ async def install_ssh_fixture(home: Path, plugin: Path) -> tuple[Path, Path]:
         env=env,
     )
     executable, = packages.rglob("ssh.exe" if os.name == "nt" else "ssh")
+    if not os.access(executable, os.X_OK):
+        raise PermissionError(f"The local SSH fixture is not executable: {executable}")
     return executable.parent, packages
 
 
@@ -179,8 +182,13 @@ class DeploymentTests(unittest.IsolatedAsyncioTestCase):
         cls.host_env["PIP_CACHE_DIR"] = str(cache.expanduser().resolve())
         log = cls.data / "logs" / "remote-hello.jsonl"
         step = "Checking the bundled virtualenv" if bundled else "Preparing dependencies with pip"
-        print(f"{step}. Live JSON log at {log}", file=sys.stderr, flush=True)
         try:
+            with (cls.plugin / "config.toml").open("rb") as config_file:
+                host = tomllib.load(config_file).get("servername")
+            if not isinstance(host, str) or not host.strip():
+                raise ValueError(f"Set servername in {ROOT / 'config.toml'} to an SSH hostname or alias.")
+            cls.servername = host.strip()
+            print(f"{step}. Live JSON log at {log}", file=sys.stderr, flush=True)
             asyncio.run(run_installer([*cls.command, "--install-only"], cwd=cls.plugin, env=cls.host_env))
         except (Exception, KeyboardInterrupt) as exc:
             save_install_failure(log, exc)
@@ -207,8 +215,7 @@ class DeploymentTests(unittest.IsolatedAsyncioTestCase):
                 return reply["result"]
         self.fail(f"The deployed server closed stdout before replying to {method}.")
 
-    async def verify_server(self, env, host, expected):
-        (self.data / "config.toml").write_text(f'servername = "{host}"\n')
+    async def verify_server(self, env, expected):
         process = await asyncio.create_subprocess_exec(
             *self.command, cwd=self.plugin, env=env,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
@@ -244,26 +251,25 @@ class DeploymentTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(any(row["event"] == "venv.loaded" for row in events))
             self.assertFalse((self.data / "packages").exists(), "Packaged launch installed dependencies")
         completed = [(row["server"], row["exit_code"]) for row in events if row["event"] == "tool.completed"]
-        self.assertEqual(completed, [(host, 0)])
-        print(f"{host} returned {expected!r} over MCP {REVISION}", flush=True)
+        self.assertEqual(completed, [(self.servername, 0)])
+        print(f"{self.servername} returned {expected!r} over MCP {REVISION}", flush=True)
 
     async def test_local_ssh(self):
-        host = "deployment-test.invalid"
         home = self.data / "fake home"
         home.mkdir()
         bin_dir, packages = await install_ssh_fixture(home, self.plugin)
         env = dict(self.host_env, HOME=str(home), USERPROFILE=str(home), PYTHONPATH=str(packages),
                    PATH=str(bin_dir) + os.pathsep + self.host_env.get("PATH", os.defpath))
         env.pop("SSH_AUTH_SOCK", None)
-        await self.verify_server(env, host, "local fixture | " + GREETING)
+        await self.verify_server(env, "local fixture | " + GREETING)
         calls = (self.data / "ssh-calls.jsonl").read_text().splitlines()
         self.assertEqual(len(calls), 1)
-        self.assertEqual(json.loads(calls[0])[-2:], [host, 'echo "Hello from remote server"'])
+        self.assertEqual(json.loads(calls[0])[-2:], [self.servername, 'echo "Hello from remote server"'])
 
-    async def test_real_pilatusslurm(self):
+    async def test_real_ssh(self):
         # A fresh process inherits the host's real PATH, SSH config, and SSH agent.
         self.assertIsNotNone(shutil.which("ssh", path=self.host_env.get("PATH")), "OpenSSH is required")
-        await self.verify_server(self.host_env, "pilatusslurm", GREETING)
+        await self.verify_server(self.host_env, GREETING)
 
 
 if __name__ == "__main__":

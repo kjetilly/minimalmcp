@@ -1,8 +1,8 @@
 # Remote Hello
 
 Remote Hello is a local stdio plugin for Agent Plugins 1.0.0 clients. Its one
-tool, `say_hello_remote()`, runs `echo "Hello from remote server"` on
-`pilatusslurm` over SSH and returns the remote output. It supports MCP revision
+tool, `say_hello_remote()`, runs `echo "Hello from remote server"` on the
+configured SSH server and returns the remote output. It supports MCP revision
 `2026-07-28`.
 
 ## Build a ZIP with dependencies
@@ -91,10 +91,11 @@ the test stops the installer's process tree before cleaning up. A failed preflig
 prints the path to a saved JSON log containing the pip output and the setup error.
 
 After setup, the test launches the manifest command twice. Each run sends `server/discover`,
-`tools/list`, and `tools/call` over MCP `2026-07-28`. The local check uses a
-temporary SSH executable to verify the arguments and forwarded stdout. The
-live check uses your normal SSH configuration and requires
-`pilatusslurm` to return `Hello from remote server`. A failed connection or
+`tools/list`, and `tools/call` over MCP `2026-07-28`. Both checks read
+`servername` from the `config.toml` beside `test_deployment.py`. The local check
+uses a temporary SSH executable to verify the host argument and forwarded stdout.
+The live check connects to that host with your normal SSH configuration and
+expects `Hello from remote server`. A failed connection or
 unexpected reply makes the script exit unsuccessfully.
 
 ## Verify the remote call
