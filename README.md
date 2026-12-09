@@ -43,6 +43,22 @@ the configured host once resolved, and the SSH exit code when available.
 Installer failures, invalid MCP messages, MCP error responses, tool exceptions,
 and uncaught exceptions are logged. Tool and uncaught exceptions include a traceback.
 
+## Test a deployment
+
+Run both deployment checks from the project or the extracted release.
+
+```sh
+python3 test_deployment.py
+```
+
+The script stages a temporary plugin, installs its dependencies with pip, and
+launches the manifest command twice. Each run sends `server/discover`,
+`tools/list`, and `tools/call` over MCP `2026-07-28`. The local check on
+macOS and Linux verifies the SSH arguments and that the tool forwards remote
+stdout. The live check uses your normal SSH configuration and requires
+`pilatusslurm` to return `Hello from remote server`. A failed connection or
+unexpected reply makes the script exit unsuccessfully.
+
 ## Verify the remote call
 
 From the plugin directory, run the smoke test. It prepares the pip installation,
