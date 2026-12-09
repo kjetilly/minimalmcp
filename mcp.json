@@ -3,11 +3,8 @@
   "mcpServers": {
     "remote-hello": {
       "type": "stdio",
-      "command": "uv",
-      "args": ["run", "--script", "server.py"],
-      "env": {
-        "UV_CACHE_DIR": "${PLUGIN_DATA}/uv-cache"
-      }
+      "command": "python3",
+      "args": ["${PLUGIN_ROOT}/launch.py"]
     }
   }
 }

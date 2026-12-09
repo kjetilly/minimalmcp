@@ -10,22 +10,55 @@ tool, `say_hello_remote()`, runs `echo "Hello from remote server"` on
 Extract the release ZIP into a directory and load the directory containing
 `plugin.json` in a client that supports local stdio plugins. You can also load
 this source directory directly. The client uses `mcp.json` to start the server.
-It needs `uv`, OpenSSH, and noninteractive SSH access to the configured host.
-On first launch, `uv` installs the Python dependency in the plugin data directory.
+It needs Python 3.11 or newer with pip, OpenSSH, and noninteractive SSH access
+to the configured host. The launcher runs `python3 -m pip install` with the
+bundled `requirements.txt` on first use. It reuses the completed installation
+in `PLUGIN_DATA/packages` for the same Python ABI, platform, and requirements.
+For clients with a short discovery timeout, prepare the dependencies before
+loading the plugin. Use the same plugin data directory the client will supply.
+
+```sh
+PLUGIN_DATA="/path/to/client/plugin-data" python3 launch.py --install-only
+```
 
 Call `say_hello_remote` with `{}`. To change the host, set `servername` in
 `config.toml`. An installed plugin also accepts a `config.toml` in its
 client-provided `PLUGIN_DATA` directory. That file takes precedence on each call.
 
+## Logs
+
+Each run appends one JSON object per line to `PLUGIN_DATA/logs/remote-hello.jsonl`.
+For standalone launches the default data directory is `$XDG_STATE_HOME/remote-hello`
+or `~/.local/state/remote-hello`. On POSIX systems the file has mode `0600`.
+Warnings and errors also go to stderr. If the file cannot be opened, stderr
+receives the full JSON log. The MCP client uses stdout for protocol messages.
+
+The startup event `process.environment` contains every environment variable
+name available to the process. It includes values for selected runtime
+variables such as `PATH`, `HOME`, `PLUGIN_DATA`, and `SSH_AUTH_SOCK`. Other values
+appear as `[REDACTED]`. This snapshot describes the local process that launches SSH.
+
+Each tool call has a `call_id`. Its completion or failure records elapsed time,
+the configured host once resolved, and the SSH exit code when available.
+Installer failures, invalid MCP messages, MCP error responses, tool exceptions,
+and uncaught exceptions are logged. Tool and uncaught exceptions include a traceback.
+
 ## Verify the remote call
 
-From the plugin directory, run the smoke test. It starts the server using the
-packaged command, sends `server/discover`, checks the tool list, and calls the
-tool over MCP `2026-07-28`. A successful call prints `Hello from remote server`.
+From the plugin directory, run the smoke test. It prepares the pip installation,
+starts the server using the packaged command, sends `server/discover`, checks
+the tool list, and calls the tool over MCP `2026-07-28`. A successful call
+prints `Hello from remote server`.
 
 ```sh
-uv run tests/smoke.py
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python -m unittest discover -s tests
+PLUGIN_DATA="$PWD/.plugin-data" .venv/bin/python tests/smoke.py
 ```
 
-To use the server with a standalone stdio MCP client, set its command to `uv`
-and pass `run` and the absolute path to `server.py` as separate arguments.
+This command keeps the smoke test's log at `.plugin-data/logs/remote-hello.jsonl`.
+
+For a standalone stdio MCP client, set its command to `python3` and pass the
+absolute path to `launch.py` as its argument. An existing Python environment
+with the requirements installed can also run `server.py` directly.
