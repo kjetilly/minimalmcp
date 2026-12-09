@@ -21,7 +21,8 @@ REQUIREMENTS = ROOT / "requirements.txt"
 BUNDLE_INFO = "bundled-venv.json"
 RUNTIME_FILES = (
     "plugin.json", "mcp.json", "config.toml", "requirements.txt",
-    "launch.py", "server.py", "logged_stdio.py", "plugin_logging.py",
+    "launch.py", "server.py", "ssh_config.py", "logged_stdio.py", "plugin_logging.py",
+    "mcp-2026-07-28.schema.json", "MCP-SCHEMA-LICENSE.txt",
 )
 logger = logging.getLogger("remote_hello.install")
 

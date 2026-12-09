@@ -1,1 +1,4 @@
-servername = "pilatusslurm"
+servername = "servername"
+# port = 2222
+# username = "cluster-user"
+# keyfile = "~/.ssh/id_ed25519"

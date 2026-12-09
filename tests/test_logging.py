@@ -56,10 +56,11 @@ class LoggingTests(unittest.TestCase):
     def test_ssh_start_and_timeout_errors_are_logged(self):
         import server
 
-        for error in (FileNotFoundError("ssh"), subprocess.TimeoutExpired("ssh", 30)):
+        (self.data / "config.toml").write_text('servername = "test-host"\n')
+        for error in (FileNotFoundError("ssh"), TimeoutError()):
             with self.subTest(error=type(error).__name__), (
-                patch.object(server, "configured_servername", return_value="test-host")
-            ), patch.object(server.subprocess, "run", side_effect=error):
+                patch.dict(os.environ, PLUGIN_DATA=str(self.data))
+            ), patch.object(server.anyio, "run_process", side_effect=error):
                 with self.assertLogs("remote_hello.server", "ERROR") as logs:
                     with self.assertRaises((FileNotFoundError, RuntimeError)):
                         server.say_hello_remote()

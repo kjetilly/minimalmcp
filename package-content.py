@@ -8,13 +8,13 @@ import subprocess
 import sys
 import sysconfig
 import tempfile
-import tomllib
 import venv
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from launch import BUNDLE_INFO, ROOT, RUNTIME_FILES, run_pip, runtime_tag
 from plugin_logging import configure_logging
+from ssh_config import parse_ssh_config
 
 
 def build_package(mcp_json: Path, config_toml: Path, output_dir: Path) -> Path:
@@ -25,9 +25,7 @@ def build_package(mcp_json: Path, config_toml: Path, output_dir: Path) -> Path:
     mcp = json.loads(settings["mcp.json"])
     if not isinstance(mcp, dict) or not isinstance(mcp.get("mcpServers"), dict):
         raise ValueError(f"{mcp_json} must contain an mcpServers object.")
-    host = tomllib.loads(settings["config.toml"].decode("utf-8")).get("servername")
-    if not isinstance(host, str) or not host.strip():
-        raise ValueError(f"{config_toml} must contain a nonempty servername string.")
+    parse_ssh_config(config_toml, settings["config.toml"])
 
     output_dir = output_dir.expanduser().resolve()
     output_dir.mkdir(parents=True, exist_ok=True)

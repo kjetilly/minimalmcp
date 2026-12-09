@@ -12,17 +12,23 @@ import subprocess
 import sys
 import tempfile
 import time
-import tomllib
 import unittest
+from contextlib import asynccontextmanager
+from dataclasses import asdict
 from pathlib import Path
 from zipfile import ZipFile
 
 from launch import BUNDLE_INFO, RUNTIME_FILES
 from plugin_logging import JsonFormatter, data_directory
+from ssh_config import load_ssh_config
 
 
 ROOT = Path(__file__).resolve().parent
 REVISION = "2026-07-28"
+VERSION = "io.modelcontextprotocol/protocolVersion"
+CLIENT_CAPS = "io.modelcontextprotocol/clientCapabilities"
+CLIENT_INFO = "io.modelcontextprotocol/clientInfo"
+SERVER_INFO = "io.modelcontextprotocol/serverInfo"
 GREETING = "Hello from remote server"
 PROCESS_GROUP = (
     {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
@@ -36,16 +42,30 @@ import json
 import os
 import shlex
 import sys
+import time
 from pathlib import Path
 
 def main():
     with (Path(os.environ["PLUGIN_DATA"]) / "ssh-calls.jsonl").open("a") as calls:
         print(json.dumps(sys.argv[1:]), file=calls)
+    if marker := os.environ.get("REMOTE_HELLO_FIXTURE_WAIT"):
+        waiting = Path(marker)
+        waiting.touch()
+        deadline = time.monotonic() + 15
+        while waiting.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
     command = shlex.split(sys.argv[-1])
     if command[:1] != ["echo"]:
         sys.exit("The local SSH fixture only supports echo")
     print("local fixture | " + " ".join(command[1:]))
 '''
+
+
+def request(request_id, method, **params):
+    params.setdefault("_meta", {
+        VERSION: REVISION, CLIENT_CAPS: {}, CLIENT_INFO: {"name": "deployment-test", "version": "1.0"},
+    })
+    return {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}
 
 
 async def stop_process_tree(process):
@@ -151,7 +171,66 @@ async def install_ssh_fixture(home: Path, plugin: Path) -> tuple[Path, Path]:
     return executable.parent, packages
 
 
-class DeploymentTests(unittest.IsolatedAsyncioTestCase):
+class StdioAssertions:
+    async def exchange(self, process, frame, expected_id):
+        wire = frame if isinstance(frame, bytes) else json.dumps(frame).encode()
+        async with asyncio.timeout(45):
+            process.stdin.write(wire + b"\n")
+            await process.stdin.drain()
+            while line := await process.stdout.readline():
+                reply = json.loads(line)
+                self.assertEqual(reply["jsonrpc"], "2.0")
+                if "method" in reply and "id" not in reply:
+                    continue  # A notification can precede the reply.
+                if expected_id is None:
+                    self.assertNotIn("id", reply, reply)
+                else:
+                    self.assertEqual(reply["id"], expected_id, reply)
+                self.assertNotEqual("result" in reply, "error" in reply, reply)
+                return reply
+        self.fail(f"The deployed server closed stdout before replying to {expected_id!r}.")
+
+    async def rpc(self, process, request_id, method, **params):
+        reply = await self.exchange(process, request(request_id, method, **params), request_id)
+        self.assertNotIn("error", reply, reply)
+        result = reply["result"]
+        self.assertEqual(result["resultType"], "complete")
+        info = result["_meta"][SERVER_INFO]
+        self.assertEqual({key: info[key] for key in self.server_info}, self.server_info)
+        if method in ("server/discover", "tools/list"):
+            self.assertIs(type(result["ttlMs"]), int)
+            self.assertGreaterEqual(result["ttlMs"], 0)
+            self.assertIn(result["cacheScope"], ("public", "private"))
+        return result
+
+    async def rpc_error(self, process, frame, expected_id, code):
+        reply = await self.exchange(process, frame, expected_id)
+        self.assertIn("error", reply, reply)
+        self.assertEqual(reply["error"]["code"], code, reply)
+        self.assertIsInstance(reply["error"]["message"], str)
+        return reply["error"]
+
+    @asynccontextmanager
+    async def running_server(self, env):
+        process = await asyncio.create_subprocess_exec(
+            *self.command, cwd=self.plugin, env=env,
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            **PROCESS_GROUP,
+        )
+        try:
+            yield process
+        finally:
+            process.stdin.close()
+            try:
+                await asyncio.wait_for(process.wait(), timeout=10)
+            except TimeoutError:
+                await stop_process_tree(process)
+                self.fail("The MCP server did not exit after stdin closed.")
+            self.assertEqual(process.returncode, 0)
+            self.assertEqual(await process.stdout.read(), b"", "Unsolicited reply on shutdown")
+
+
+class DeploymentTests(StdioAssertions, unittest.IsolatedAsyncioTestCase):
     @classmethod
     def setUpClass(cls):
         temp = tempfile.TemporaryDirectory(prefix="remote-hello-deployment-")
@@ -168,6 +247,7 @@ class DeploymentTests(unittest.IsolatedAsyncioTestCase):
             shutil.copytree(ROOT / ".venv", cls.plugin / ".venv")
 
         manifest = json.loads((cls.plugin / "plugin.json").read_bytes())
+        cls.server_info = {key: manifest[key] for key in ("name", "version")}
         config = json.loads((cls.plugin / "mcp.json").read_bytes())
         entry = config["mcpServers"][manifest["name"]]
         if entry["type"] != "stdio":
@@ -183,11 +263,15 @@ class DeploymentTests(unittest.IsolatedAsyncioTestCase):
         log = cls.data / "logs" / "remote-hello.jsonl"
         step = "Checking the bundled virtualenv" if bundled else "Preparing dependencies with pip"
         try:
-            with (cls.plugin / "config.toml").open("rb") as config_file:
-                host = tomllib.load(config_file).get("servername")
-            if not isinstance(host, str) or not host.strip():
-                raise ValueError(f"Set servername in {ROOT / 'config.toml'} to an SSH hostname or alias.")
-            cls.servername = host.strip()
+            cls.ssh = load_ssh_config(ROOT / "config.toml")
+            if cls.ssh.keyfile is not None:
+                # The temporary deployment and the local fixture's HOME both move.
+                # Keep pointing at the identity selected by the original config.
+                with (cls.plugin / "config.toml").open("w", encoding="utf-8") as staged:
+                    for name, value in asdict(cls.ssh).items():
+                        if value is not None:
+                            literal = json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
+                            print(f"{name} = {literal}", file=staged)
             print(f"{step}. Live JSON log at {log}", file=sys.stderr, flush=True)
             asyncio.run(run_installer([*cls.command, "--install-only"], cwd=cls.plugin, env=cls.host_env))
         except (Exception, KeyboardInterrupt) as exc:
@@ -196,32 +280,36 @@ class DeploymentTests(unittest.IsolatedAsyncioTestCase):
                 cleanup_deployment(temp)  # unittest skips class cleanup on Ctrl+C.
             raise
 
-    async def rpc(self, process, request_id, method, **params):
-        params["_meta"] = {
-            "io.modelcontextprotocol/protocolVersion": REVISION,
-            "io.modelcontextprotocol/clientCapabilities": {},
-        }
-        frame = {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}
-        async with asyncio.timeout(45):
-            process.stdin.write((json.dumps(frame) + "\n").encode())
-            await process.stdin.drain()
-            while line := await process.stdout.readline():
-                reply = json.loads(line)
-                self.assertEqual(reply["jsonrpc"], "2.0")
-                if "method" in reply and "id" not in reply:
-                    continue  # A notification can precede the reply.
-                self.assertEqual(reply["id"], request_id, reply)
-                self.assertNotIn("error", reply, reply)
-                return reply["result"]
-        self.fail(f"The deployed server closed stdout before replying to {method}.")
+    async def test_protocol(self):
+        async with self.running_server(self.host_env) as process:
+            await self.rpc_error(process, b"invalid json", None, -32700)
+            await self.rpc_error(process, {"jsonrpc": "1.0", "id": "bad", "method": "tools/list"}, "bad", -32600)
+            await self.rpc_error(process, request(True, "tools/list"), None, -32600)
+            await self.rpc_error(process, request(1, "server/discover", _meta={CLIENT_CAPS: {}}), 1, -32602)
+            future = "2099-01-01"
+            error = await self.rpc_error(
+                process, request(2, "tools/list", _meta={VERSION: future, CLIENT_CAPS: {}}), 2, -32022,
+            )
+            self.assertEqual(error["data"]["requested"], future)
+            self.assertIn(REVISION, error["data"]["supported"])
+
+            # A client can begin with tools/list and omit optional clientInfo.
+            await self.rpc(process, "first", "tools/list", _meta={VERSION: REVISION, CLIENT_CAPS: {}})
+            await self.rpc_error(process, request(3, "tools/list", _meta={VERSION: REVISION}), 3, -32602)
+            await self.rpc_error(process, request(4, "ping"), 4, -32601)
+            await self.rpc_error(process, request(5, "tools/call", name="unknown"), 5, -32602)
+            await self.rpc_error(process, request(6, "tools/call", name="say_hello_remote", arguments=None), 6, -32602)
+            invalid = await self.rpc(process, 7, "tools/call", name="say_hello_remote", arguments={"host": "ignored"})
+            self.assertIs(invalid["isError"], True)
+            self.assertIn("no arguments", invalid["content"][0]["text"])
+            log = self.data / "logs" / "remote-hello.jsonl"
+            with log.open(encoding="utf-8") as stream:
+                self.assertFalse(any(row["pid"] == process.pid and row["event"] == "tool.started"
+                                     for row in map(json.loads, stream)), "Invalid request started SSH")
+            await self.rpc(process, "recovered", "server/discover")
 
     async def verify_server(self, env, expected):
-        process = await asyncio.create_subprocess_exec(
-            *self.command, cwd=self.plugin, env=env,
-            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-            **PROCESS_GROUP,
-        )
-        try:
+        async with self.running_server(env) as process:
             discovery = await self.rpc(process, 1, "server/discover")
             self.assertIn(REVISION, discovery["supportedVersions"])
             self.assertIn("tools", discovery["capabilities"])
@@ -229,20 +317,16 @@ class DeploymentTests(unittest.IsolatedAsyncioTestCase):
             listing = await self.rpc(process, 2, "tools/list")
             tools = listing["tools"]
             self.assertEqual([tool["name"] for tool in tools], ["say_hello_remote"])
+            self.assertEqual(tools[0]["inputSchema"]["type"], "object")
             self.assertEqual(tools[0]["inputSchema"].get("properties", {}), {})
+            self.assertIs(tools[0]["inputSchema"]["additionalProperties"], False)
+            self.assertEqual(tools[0]["outputSchema"]["properties"]["result"]["type"], "string")
 
             result = await self.rpc(process, 3, "tools/call", name="say_hello_remote", arguments={})
             self.assertFalse(result.get("isError", False), result)
             content = [(part["type"], part.get("text")) for part in result["content"]]
             self.assertEqual(content, [("text", expected)])
-        finally:
-            process.stdin.close()
-            try:
-                await asyncio.wait_for(process.wait(), timeout=10)
-            except TimeoutError:
-                await stop_process_tree(process)
-                self.fail("The MCP server did not exit after stdin closed.")
-        self.assertEqual(process.returncode, 0)
+            self.assertEqual(result["structuredContent"], {"result": expected})
 
         log = self.data / "logs" / "remote-hello.jsonl"
         with log.open(encoding="utf-8") as stream:
@@ -251,8 +335,8 @@ class DeploymentTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(any(row["event"] == "venv.loaded" for row in events))
             self.assertFalse((self.data / "packages").exists(), "Packaged launch installed dependencies")
         completed = [(row["server"], row["exit_code"]) for row in events if row["event"] == "tool.completed"]
-        self.assertEqual(completed, [(self.servername, 0)])
-        print(f"{self.servername} returned {expected!r} over MCP {REVISION}", flush=True)
+        self.assertEqual(completed, [(self.ssh.servername, 0)])
+        print(f"{self.ssh.servername} returned {expected!r} over MCP {REVISION}", flush=True)
 
     async def test_local_ssh(self):
         home = self.data / "fake home"
@@ -264,7 +348,37 @@ class DeploymentTests(unittest.IsolatedAsyncioTestCase):
         await self.verify_server(env, "local fixture | " + GREETING)
         calls = (self.data / "ssh-calls.jsonl").read_text().splitlines()
         self.assertEqual(len(calls), 1)
-        self.assertEqual(json.loads(calls[0])[-2:], [self.servername, 'echo "Hello from remote server"'])
+        self.assertEqual(json.loads(calls[0]), [
+            "-nT", "-o", "BatchMode=yes", *self.ssh.options(), "--",
+            self.ssh.servername, 'echo "Hello from remote server"',
+        ])
+        await self.verify_cancellation(env)
+
+    async def verify_cancellation(self, env):
+        waiting = self.data / "ssh-waiting"
+        log = self.data / "logs" / "remote-hello.jsonl"
+        async with self.running_server(dict(env, REMOTE_HELLO_FIXTURE_WAIT=str(waiting))) as process:
+            try:
+                call = request("cancel-me", "tools/call", name="say_hello_remote")
+                process.stdin.write(json.dumps(call).encode() + b"\n")
+                await process.stdin.drain()
+                async with asyncio.timeout(10):
+                    while not waiting.exists():
+                        await asyncio.sleep(0.05)
+                cancel = {"jsonrpc": "2.0", "method": "notifications/cancelled",
+                          "params": {"requestId": "cancel-me"}}
+                process.stdin.write(json.dumps(cancel).encode() + b"\n")
+                await process.stdin.drain()
+                await self.rpc(process, "after-cancel", "tools/list")
+                async with asyncio.timeout(5):
+                    while True:
+                        with log.open(encoding="utf-8") as stream:
+                            if any(row["pid"] == process.pid and row["event"] == "tool.cancelled"
+                                   for row in map(json.loads, stream)):
+                                break
+                        await asyncio.sleep(0.05)
+            finally:
+                waiting.unlink(missing_ok=True)
 
     async def test_real_ssh(self):
         # A fresh process inherits the host's real PATH, SSH config, and SSH agent.

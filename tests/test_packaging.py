@@ -28,7 +28,9 @@ class PackagingTests(unittest.TestCase):
             mcp = root / "custom manifest.json"
             mcp.write_bytes((ROOT / "mcp.json").read_bytes() + b"\n")
             config = root / "other host.toml"
-            config.write_bytes(b'# selected configuration\r\nservername = "test-host"\r\n')
+            config.write_bytes(b'# selected configuration\r\nservername = "test-host"\r\n'
+                               b'port = 2222\r\nusername = "tester"\r\nkeyfile = "my key"\r\n')
+            (root / "my key").write_text("test fixture")
             env = dict(os.environ, PLUGIN_DATA=str(root / "logs"), PIP_NO_INDEX="1", PIP_CONFIG_FILE=os.devnull)
             built = subprocess.run([sys.executable, str(source / "package-content.py"), mcp.name, config.name],
                                    cwd=root, env=env, capture_output=True, text=True)
@@ -39,6 +41,7 @@ class PackagingTests(unittest.TestCase):
             with ZipFile(archive) as bundle:
                 self.assertEqual(bundle.read("mcp.json"), mcp.read_bytes())
                 self.assertEqual(bundle.read("config.toml"), config.read_bytes())
+                self.assertNotIn("my key", bundle.namelist())
                 self.assertIn(".venv/pyvenv.cfg", bundle.namelist())
                 bundle.extractall(moved)
 

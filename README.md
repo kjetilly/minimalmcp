@@ -5,6 +5,11 @@ tool, `say_hello_remote()`, runs `echo "Hello from remote server"` on the
 configured SSH server and returns the remote output. It supports MCP revision
 `2026-07-28`.
 
+Each July request carries its protocol version and client capabilities in
+`params._meta`. A client can start with `tools/list` or `tools/call` and use
+`server/discover` to query supported versions. The plugin includes the published
+July JSON Schema and validates incoming requests offline. [MCP 2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28) · [Upstream JSON Schema](https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/schema/2026-07-28/schema.json)
+
 ## Build a ZIP with dependencies
 
 Run `package-content.py` with the paths to the MCP JSON file and SSH TOML file.
@@ -46,9 +51,32 @@ Preflight imports the server and its platform dependencies before it exits.
 PLUGIN_DATA="/path/to/client/plugin-data" python3 launch.py --install-only
 ```
 
-Call `say_hello_remote` with `{}`. To change the host, set `servername` in
-`config.toml`. An installed plugin also accepts a `config.toml` in its
-client-provided `PLUGIN_DATA` directory. That file takes precedence on each call.
+Call `say_hello_remote` with `{}`. The tool returns the greeting as text and in
+`structuredContent.result`. Each server process allows up to 10 SSH starts per
+rolling minute. Cancelling an in-flight call stops its SSH process.
+
+## Configure SSH
+
+Set `servername` to an SSH hostname or alias in `config.toml`. You can supply
+any combination of `port`, `username`, and `keyfile`. OpenSSH uses its usual
+settings for each option you omit.
+
+```toml
+servername = "pilatusslurm"
+port = 2222
+username = "cluster-user"
+keyfile = "~/.ssh/id_ed25519"
+```
+
+`port` is an integer from 1 to 65535. `keyfile` is a path on the machine
+running the plugin. A leading `~` expands to the local user's home directory.
+Relative paths start at the directory containing the active `config.toml`.
+For a Windows path with backslashes, use a TOML literal string such as
+`keyfile = 'C:\SSH Keys\cluster_ed25519'`. The ZIP carries the configured
+path, and OpenSSH reads the key on the deployment machine.
+
+The server reads the configuration on each call. A `config.toml` in the
+client-provided `PLUGIN_DATA` directory takes precedence over the bundled file.
 
 ## Logs
 
@@ -71,7 +99,7 @@ and uncaught exceptions are logged. Tool and uncaught exceptions include a trace
 
 ## Test a deployment
 
-Run both deployment checks from the project or the extracted release.
+Run the deployment checks from the project or the extracted release.
 
 ```sh
 python3 test_deployment.py
@@ -90,10 +118,16 @@ a time limit for each install in PowerShell, set
 the test stops the installer's process tree before cleaning up. A failed preflight
 prints the path to a saved JSON log containing the pip output and the setup error.
 
-After setup, the test launches the manifest command twice. Each run sends `server/discover`,
-`tools/list`, and `tools/call` over MCP `2026-07-28`. Both checks read
-`servername` from the `config.toml` beside `test_deployment.py`. The local check
-uses a temporary SSH executable to verify the host argument and forwarded stdout.
+The protocol check exercises the manifest command over stdio. It checks discovery,
+cache metadata, tool schemas, error codes, and recovery after invalid requests.
+To run this check on its own in PowerShell, use
+`python .\test_deployment.py DeploymentTests.test_protocol`.
+
+The local and live SSH checks send `server/discover`, `tools/list`, and
+`tools/call` over MCP `2026-07-28`. Both checks read
+the SSH settings from the `config.toml` beside `test_deployment.py`. The local check
+uses a temporary SSH executable to verify the connection arguments, forwarded stdout,
+and cancellation of an active call.
 The live check connects to that host with your normal SSH configuration and
 expects `Hello from remote server`. A failed connection or
 unexpected reply makes the script exit unsuccessfully.
