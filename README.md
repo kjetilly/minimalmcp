@@ -16,6 +16,7 @@ bundled `requirements.txt` on first use. It reuses the completed installation
 in `PLUGIN_DATA/packages` for the same Python ABI, platform, and requirements.
 For clients with a short discovery timeout, prepare the dependencies before
 loading the plugin. Use the same plugin data directory the client will supply.
+Preflight imports the server and its platform dependencies before it exits.
 
 ```sh
 PLUGIN_DATA="/path/to/client/plugin-data" python3 launch.py --install-only
@@ -51,11 +52,13 @@ Run both deployment checks from the project or the extracted release.
 python3 test_deployment.py
 ```
 
+In Windows PowerShell, run `python .\test_deployment.py` from the extracted folder.
+
 The script stages a temporary plugin, installs its dependencies with pip, and
 launches the manifest command twice. Each run sends `server/discover`,
-`tools/list`, and `tools/call` over MCP `2026-07-28`. The local check on
-macOS and Linux verifies the SSH arguments and that the tool forwards remote
-stdout. The live check uses your normal SSH configuration and requires
+`tools/list`, and `tools/call` over MCP `2026-07-28`. The local check uses a
+temporary SSH executable to verify the arguments and forwarded stdout. The
+live check uses your normal SSH configuration and requires
 `pilatusslurm` to return `Hello from remote server`. A failed connection or
 unexpected reply makes the script exit unsuccessfully.
 

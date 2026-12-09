@@ -3,6 +3,7 @@
 import errno
 import hashlib
 import logging
+import site
 import subprocess
 import sys
 import sysconfig
@@ -50,7 +51,13 @@ def install_dependencies() -> None:
                 if exc.errno not in (errno.EEXIST, errno.ENOTEMPTY) or not target.is_dir():
                     raise
             logger.info("pip.install_completed", extra={"fields": {"target": str(target)}})
-    sys.path.insert(0, str(target))
+    # pywin32 uses a .pth file to expose win32/lib and initialize its DLL search path.
+    site_dir = str(target.resolve())
+    sys.path[:] = [site_dir] + [path for path in sys.path if path != site_dir]
+    host_paths = set(sys.path[1:])
+    site.addsitedir(site_dir)
+    # addsitedir appends paths. Give the private install precedence over host packages.
+    sys.path.sort(key=lambda path: path in host_paths)
 
 
 if __name__ == "__main__":
@@ -59,7 +66,7 @@ if __name__ == "__main__":
     if sys.argv[1:] and not install_only:
         raise ValueError("The only supported launcher option is --install-only.")
     install_dependencies()
-    if not install_only:
-        from server import run
+    from server import run  # Verify runtime imports during preflight as well as startup.
 
+    if not install_only:
         run()
