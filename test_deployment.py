@@ -16,16 +16,13 @@ import unittest
 from pathlib import Path
 from zipfile import ZipFile
 
+from launch import BUNDLE_INFO, RUNTIME_FILES
 from plugin_logging import JsonFormatter, data_directory
 
 
 ROOT = Path(__file__).resolve().parent
 REVISION = "2026-07-28"
 GREETING = "Hello from remote server"
-RUNTIME_FILES = (
-    "plugin.json", "mcp.json", "config.toml", "requirements.txt",
-    "launch.py", "server.py", "logged_stdio.py", "plugin_logging.py",
-)
 PROCESS_GROUP = (
     {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
     if os.name == "nt" else {"start_new_session": True}
@@ -116,7 +113,7 @@ def save_install_failure(log: Path, error: BaseException) -> None:
         error.add_note(f"Could not save the installer log: {save_error}")
 
 
-async def install_ssh_fixture(home: Path) -> tuple[Path, Path]:
+async def install_ssh_fixture(home: Path, plugin: Path) -> tuple[Path, Path]:
     """Let pip generate a native console launcher (ssh.exe on Windows) offline."""
     name = "remote_hello_ssh_fixture"
     info = f"{name}-1.0.dist-info"
@@ -137,9 +134,15 @@ async def install_ssh_fixture(home: Path) -> tuple[Path, Path]:
         archive.writestr(f"{info}/RECORD", "".join(records) + f"{info}/RECORD,,\n")
 
     packages = home / "fixture"
+    env = None
+    bundle = plugin / BUNDLE_INFO
+    if bundle.is_file():
+        sites = json.loads(bundle.read_bytes())["site_packages"]
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join(str(plugin / site) for site in sites))
     await run_installer(
         [sys.executable, "-m", "pip", "--disable-pip-version-check", "--no-input", "install",
          "--quiet", "--no-index", "--no-cache-dir", "--no-deps", "--target", str(packages), str(wheel)],
+        env=env,
     )
     executable, = packages.rglob("ssh.exe" if os.name == "nt" else "ssh")
     return executable.parent, packages
@@ -156,23 +159,27 @@ class DeploymentTests(unittest.IsolatedAsyncioTestCase):
         cls.data.mkdir()
         for name in RUNTIME_FILES:
             shutil.copy2(ROOT / name, cls.plugin / name)
+        bundled = (ROOT / BUNDLE_INFO).is_file()
+        if bundled:
+            shutil.copy2(ROOT / BUNDLE_INFO, cls.plugin / BUNDLE_INFO)
+            shutil.copytree(ROOT / ".venv", cls.plugin / ".venv")
 
-        manifest = json.loads((cls.plugin / "plugin.json").read_text())
-        config = json.loads((cls.plugin / "mcp.json").read_text())
+        manifest = json.loads((cls.plugin / "plugin.json").read_bytes())
+        config = json.loads((cls.plugin / "mcp.json").read_bytes())
         entry = config["mcpServers"][manifest["name"]]
         if entry["type"] != "stdio":
             raise ValueError("The deployment test requires a stdio server.")
-        args = [
+        cls.command = [
             arg.replace("${PLUGIN_ROOT}", str(cls.plugin)).replace("${PLUGIN_DATA}", str(cls.data))
-            for arg in entry["args"]
+            for arg in [entry["command"], *entry["args"]]
         ]
-        cls.command = [entry["command"], *args]
         cls.host_env = dict(os.environ, PLUGIN_ROOT=str(cls.plugin), PLUGIN_DATA=str(cls.data))
         # Share downloaded wheels between runs. The installed packages are always fresh.
         cache = Path(os.environ.get("PIP_CACHE_DIR") or data_directory() / "pip-cache")
         cls.host_env["PIP_CACHE_DIR"] = str(cache.expanduser().resolve())
         log = cls.data / "logs" / "remote-hello.jsonl"
-        print(f"Preparing dependencies with pip. Live JSON log at {log}", file=sys.stderr, flush=True)
+        step = "Checking the bundled virtualenv" if bundled else "Preparing dependencies with pip"
+        print(f"{step}. Live JSON log at {log}", file=sys.stderr, flush=True)
         try:
             asyncio.run(run_installer([*cls.command, "--install-only"], cwd=cls.plugin, env=cls.host_env))
         except (Exception, KeyboardInterrupt) as exc:
@@ -231,9 +238,12 @@ class DeploymentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(process.returncode, 0)
 
         log = self.data / "logs" / "remote-hello.jsonl"
-        events = (json.loads(line) for line in log.read_text().splitlines())
-        completed = [(row["server"], row["exit_code"]) for row in events
-                     if row["pid"] == process.pid and row["event"] == "tool.completed"]
+        with log.open(encoding="utf-8") as stream:
+            events = [row for row in map(json.loads, stream) if row["pid"] == process.pid]
+        if (self.plugin / BUNDLE_INFO).is_file():
+            self.assertTrue(any(row["event"] == "venv.loaded" for row in events))
+            self.assertFalse((self.data / "packages").exists(), "Packaged launch installed dependencies")
+        completed = [(row["server"], row["exit_code"]) for row in events if row["event"] == "tool.completed"]
         self.assertEqual(completed, [(host, 0)])
         print(f"{host} returned {expected!r} over MCP {REVISION}", flush=True)
 
@@ -241,7 +251,7 @@ class DeploymentTests(unittest.IsolatedAsyncioTestCase):
         host = "deployment-test.invalid"
         home = self.data / "fake home"
         home.mkdir()
-        bin_dir, packages = await install_ssh_fixture(home)
+        bin_dir, packages = await install_ssh_fixture(home, self.plugin)
         env = dict(self.host_env, HOME=str(home), USERPROFILE=str(home), PYTHONPATH=str(packages),
                    PATH=str(bin_dir) + os.pathsep + self.host_env.get("PATH", os.defpath))
         env.pop("SSH_AUTH_SOCK", None)

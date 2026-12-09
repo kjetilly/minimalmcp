@@ -5,13 +5,37 @@ tool, `say_hello_remote()`, runs `echo "Hello from remote server"` on
 `pilatusslurm` over SSH and returns the remote output. It supports MCP revision
 `2026-07-28`.
 
+## Build a ZIP with dependencies
+
+Run `package-content.py` with the paths to the MCP JSON file and SSH TOML file.
+In PowerShell, for example, run this on the Windows machine used for the build.
+
+```powershell
+python .\package-content.py .\mcp.json .\config.toml --output-dir .\release
+```
+
+The output directory defaults to `./dist` in the current working directory.
+You can also use `-o` or give the output directory as the third positional argument.
+The script prints the finished ZIP path. It creates a fresh `.venv`, installs
+`requirements.txt` with pip, checks dependencies, and imports the server before
+publishing the archive. The supplied files become `mcp.json` and `config.toml`
+at the archive root, with their contents preserved.
+
+Build on the destination OS and architecture with a matching Python ABI
+(for example, 64-bit Windows with CPython 3.12). The ZIP filename includes
+the build platform and ABI. After extraction, the MCP entry should invoke
+`${PLUGIN_ROOT}/launch.py` with that version of Python. The launcher loads the
+bundled site-packages relative to its own location and starts offline. This also
+works when the extraction directory differs from the build path. Standard venv
+activation and console scripts can contain absolute build paths. [Python venv documentation](https://docs.python.org/3/library/venv.html#how-venvs-work)
+
 ## Load the plugin
 
 Extract the release ZIP into a directory and load the directory containing
 `plugin.json` in a client that supports local stdio plugins. You can also load
 this source directory directly. The client uses `mcp.json` to start the server.
-It needs Python 3.11 or newer with pip, OpenSSH, and noninteractive SSH access
-to the configured host. The launcher runs `python3 -m pip install` with the
+It needs a compatible Python 3.11 or newer, OpenSSH, and noninteractive SSH access
+to the configured host. For source deployments, the launcher uses pip with the
 bundled `requirements.txt` on first use. It reuses the completed installation
 in `PLUGIN_DATA/packages` for the same Python ABI, platform, and requirements.
 For clients with a short discovery timeout, prepare the dependencies before
@@ -58,7 +82,8 @@ The Windows ZIP sets the manifest command to `python`. For a source checkout,
 set `command` in `mcp.json` to `python` if PowerShell cannot find `python3`.
 
 The script prints the live installer log path before preparing a fresh deployment.
-It reuses pip downloads from `PIP_CACHE_DIR` or the normal plugin data directory's
+For a content ZIP, it stages and checks the bundled virtualenv. For a source
+deployment, it reuses pip downloads from `PIP_CACHE_DIR` or the normal plugin data directory's
 `pip-cache`. By default it waits for pip and the server import to finish. To set
 a time limit for each install in PowerShell, set
 `$env:REMOTE_HELLO_INSTALL_TIMEOUT = "900"` (seconds). On timeout or Ctrl+C,
@@ -74,7 +99,7 @@ unexpected reply makes the script exit unsuccessfully.
 
 ## Verify the remote call
 
-From the plugin directory, run the smoke test. It prepares the pip installation,
+From a source checkout, run the smoke test. It prepares the pip installation,
 starts the server using the packaged command, sends `server/discover`, checks
 the tool list, and calls the tool over MCP `2026-07-28`. A successful call
 prints `Hello from remote server`.
